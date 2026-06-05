@@ -1,0 +1,19 @@
+# Dependency directories
+node_modules/
+
+# Local env files
+.env
+.env.local
+
+# Google API Credentials (Service Account)
+google-credentials.json
+
+# Log files
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# OS files
+Thumbs.db
+ehthumbs.db
+.DS_Store

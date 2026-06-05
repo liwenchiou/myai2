@@ -1,0 +1,20 @@
+{
+  "name": "discord-gemini-todo-bot",
+  "version": "1.0.0",
+  "description": "Discord AI Assistant using Google Gemini and Google Sheets",
+  "main": "index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@google/genai": "^2.4.0",
+    "axios": "^1.16.1",
+    "discord.js": "^14.15.3",
+    "dotenv": "^16.4.5",
+    "googleapis": "^140.0.1",
+    "node-cron": "^3.0.3",
+    "node-ical": "^0.26.1",
+    "playwright": "^1.60.0"
+  }
+}
