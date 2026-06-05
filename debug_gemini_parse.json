@@ -1,4 +1,0 @@
-{
-  "text": "[\n  {\n    \"action\": \"COMPLETE\",\n    \"contents\": [\"2\", \"3\", \"4\"],\n    \"date\": \"\"\n  },\n  {\n    \"action\": \"ADD\",\n    \"contents\": [\"ESG 21C 加入公里數總和\"],\n    \"date\": \"\"\n  }\n]",
-  "error": "ReferenceError: parsedResults is not defined"
-}
