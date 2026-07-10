@@ -60,10 +60,10 @@ const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
  * 封裝 Gemini API 呼叫，加入針對 503 (High Demand) 錯誤的自動重試機制
  */
 async function generateContentWithRetry(options, retries = 3) {
-  const primaryModel = options.model || 'gemini-3.5-flash';
+  const primaryModel = options.model || 'gemini-2.5-flash';
   // 建立備用模型順序列表，避免單一模型發生 503 或額度超限 (429)
   const modelsToTry = [primaryModel];
-  const fallbackList = ['gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-1.5-flash'];
+  const fallbackList = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-3.5-flash'];
   for (const m of fallbackList) {
     if (!modelsToTry.includes(m)) {
       modelsToTry.push(m);
@@ -804,7 +804,7 @@ async function handleCalendarMessage(message) {
 
     // 2. 呼叫 Gemini 進行意圖分類 (QUERY 還是 ADD)
     const intentResponse = await generateContentWithRetry({
-      model: 'gemini-3.5-flash',
+      model: 'gemini-2.5-flash',
       contents: contents,
       config: {
         systemInstruction: `你是一個精準的行事曆意圖與行程抽取模組。請解析使用者的意圖。如果使用者明確表示要「新增行程、記下安排、安排行程」等，請歸類為 ADD 並抽取詳細資訊（時間請務必轉化為 YYYY-MM-DDTHH:mm:ss 格式，以時間基準為推算起點）；如果是要查詢、問答或一般對話，請歸類為 QUERY。請直接輸出 JSON 格式，不要包裹在 markdown code block 中。
@@ -919,7 +919,7 @@ ${userRawText}
 5. 【極度重要】如果有「跨日/多天行程」（例如 6/9 ~ 6/11 的全天活動），請在整理「每日行程清單」時，務必將該行程「展開」並顯示在它涵蓋的每一天之下（也就是 6/9、6/10、6/11 的條目下都要出現該活動），讓主人每天的總覽都能看到。`;
 
       const geminiResponse = await generateContentWithRetry({
-        model: 'gemini-3.5-flash',
+        model: 'gemini-2.5-flash',
         contents: prompt,
         config: {
           systemInstruction: '你是一個極度貼心、聰明且專業的個人私人秘書，擅長將繁雜的 Google Calendar 行事曆整理成乾淨、溫馨、有條理的對話簡報。'
@@ -1033,7 +1033,7 @@ ${formattedEvents}
 4. 在晨報最開頭主動 Ping 使用者（格式為：親愛的 <@${process.env.MY_DISCORD_ID}> 早安！）。`;
 
       const geminiResponse = await generateContentWithRetry({
-        model: 'gemini-3.5-flash',
+        model: 'gemini-2.5-flash',
         contents: prompt,
         config: {
           systemInstruction: '你是一個精緻貼心、聰明且專業的個人私人秘書，擅長將 Google Calendar 行事曆整理成乾淨、溫馨、極具條理的每日晨間行程早報。'
@@ -1231,7 +1231,7 @@ async function handleTodoMessage(message) {
 
     // 使用 Gemini 進行意圖抽取
     const geminiResponse = await generateContentWithRetry({
-      model: 'gemini-3.5-flash',
+      model: 'gemini-2.5-flash',
       contents: contents,
       config: {
         systemInstruction: '你是一個精準的中文待辦事項語意解析模組。你的職責是解構使用者的自然語言，轉換成標準的 JSON 格式。\n\n【重要指示】\n如果使用者在一句話中包含「多個不同的動作」（例如：「2完成 增加 ESG 21C 加入公里數總和」包含了「完成第2項」以及「新增一項 ESG 21C 加入公里數總和」），請務必將它們拆分成多個獨立的物件放入 JSON 陣列中！千萬不要把不同的操作混淆在同一個物件裡。\n請勿在 JSON 以外加上任何解釋字眼。',
