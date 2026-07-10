@@ -1538,7 +1538,7 @@ discordClient.login(process.env.DISCORD_TOKEN);
 // ==========================================
 // 建立 API 伺服器 (供外部系統呼叫以發送訊息)
 // ==========================================
-const apiPort = process.env.API_PORT || 3333;
+const apiPort = process.env.PORT || process.env.API_PORT || 3333;
 
 const apiServer = http.createServer(async (req, res) => {
   // 設定 CORS
