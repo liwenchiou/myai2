@@ -30,6 +30,9 @@ if (missing.length > 0) {
 
 // 驗證 Google GCP 金鑰檔案是否存在
 const credentialsPath = process.env.GOOGLE_APPLICATION_CREDENTIALS || './google-credentials.json';
+if (!fs.existsSync(credentialsPath) && process.env.GOOGLE_APPLICATION_CREDENTIALS) {
+  delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
+}
 if (!fs.existsSync(credentialsPath)) {
   console.error(`x1b[33m[警告] 找不到服務帳戶憑證檔案：${credentialsPath}x1b[0m`);
   console.error('請將 Google Cloud Console 下載的 JSON 金鑰檔案放到專案目錄，並命名為 google-credentials.json');
