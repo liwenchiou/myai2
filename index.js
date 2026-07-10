@@ -38,14 +38,21 @@ if (!fs.existsSync(credentialsPath)) {
   console.error('請將 Google Cloud Console 下載的 JSON 金鑰檔案放到專案目錄，並命名為 google-credentials.json');
 }
 
-// 初始化 Google APIs 授權 (優先使用本地金鑰檔，若無則自動使用 GCP 預設憑證)
+// 初始化 Google APIs 授權 (優先使用環境變數 JSON，其次使用本地金鑰檔，最後自動使用 GCP 預設憑證)
 const authOptions = {
   scopes: [
     'https://www.googleapis.com/auth/spreadsheets',
     'https://www.googleapis.com/auth/calendar'
   ],
 };
-if (fs.existsSync(credentialsPath)) {
+if (process.env.GOOGLE_CREDENTIALS_JSON) {
+  try {
+    authOptions.credentials = JSON.parse(process.env.GOOGLE_CREDENTIALS_JSON);
+    console.log(`\x1b[32m[認證] 成功載入環境變數 GOOGLE_CREDENTIALS_JSON 憑證\x1b[0m`);
+  } catch (error) {
+    console.error(`\x1b[31m[認證錯誤] 解析 GOOGLE_CREDENTIALS_JSON 環境變數失敗：${error.message}\x1b[0m`);
+  }
+} else if (fs.existsSync(credentialsPath)) {
   authOptions.keyFile = credentialsPath;
 } else {
   console.warn(`\x1b[33m[認證] 找不到本地金鑰檔，將使用 GCP 服務預設憑證 (Application Default Credentials)\x1b[0m`);
