@@ -4,14 +4,24 @@ import { chromium } from 'playwright';
 
 // Playwright 實體 Chrome 直連免登入 WAF 繞過擷取函數
 async function fetchCapacitiesViaPlaywright(companyId, branchId, groupSize = "2") {
-  const browser = await chromium.launch({ 
+  const launchOptions = {
     headless: true,
-    channel: "chrome" 
-  });
+    args: [
+      '--disable-blink-features=AutomationControlled',
+      '--no-sandbox',
+      '--disable-setuid-sandbox'
+    ]
+  };
+  if (process.env.PLAYWRIGHT_CHANNEL) {
+    launchOptions.channel = process.env.PLAYWRIGHT_CHANNEL;
+  }
+  const browser = await chromium.launch(launchOptions);
   
   const context = await browser.newContext({
     locale: "zh-TW",
     timezoneId: "Asia/Taipei",
+    userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+    viewport: { width: 1280, height: 800 }
   });
   
   // 注入隱身腳本，移除 automation 標記以完美偽裝為一般使用者瀏覽器

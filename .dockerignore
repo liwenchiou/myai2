@@ -1,0 +1,13 @@
+node_modules
+npm-debug.log
+.git
+.gitignore
+.env
+google-credentials.json
+Dockerfile
+docker-compose.yml
+README.md
+開發報告.md
+*.png
+*.bat
+scratch/

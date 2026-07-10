@@ -1,0 +1,14 @@
+services:
+  discord-bot:
+    build: .
+    container_name: discord-gemini-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "3333:3333"  # 露出外部 API 推播埠
+    environment:
+      - PLAYWRIGHT_CHANNEL=chrome  # 使用真實的 Google Chrome 瀏覽器以繞過 WAF 阻擋
+      - TZ=Asia/Taipei
+    volumes:
+      - ./google-credentials.json:/app/google-credentials.json

@@ -5,6 +5,7 @@ import { google } from 'googleapis';
 import fs from 'fs';
 import cron from 'node-cron';
 import ical from 'node-ical';
+import http from 'http';
 import { checkIslandBuffet } from './bookingMonitor.js';
 
 // 載入環境變數
@@ -54,18 +55,56 @@ const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
  * 封裝 Gemini API 呼叫，加入針對 503 (High Demand) 錯誤的自動重試機制
  */
 async function generateContentWithRetry(options, retries = 3) {
-  for (let i = 0; i < retries; i++) {
-    try {
-      return await ai.models.generateContent(options);
-    } catch (error) {
-      if (error.status === 503 && i < retries - 1) {
-        console.warn(`[API] 遭遇 503 伺服器超載錯誤，等待 ${2 * (i + 1)} 秒後進行第 ${i + 1} 次重試...`);
-        await new Promise(resolve => setTimeout(resolve, 2000 * (i + 1))); // 等待後重試
-      } else {
-        throw error;
+  const primaryModel = options.model || 'gemini-3.5-flash';
+  // 建立備用模型順序列表，避免單一模型發生 503 或額度超限 (429)
+  const modelsToTry = [primaryModel];
+  const fallbackList = ['gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-1.5-flash'];
+  for (const m of fallbackList) {
+    if (!modelsToTry.includes(m)) {
+      modelsToTry.push(m);
+    }
+  }
+
+  let lastError = null;
+
+  for (const model of modelsToTry) {
+    const currentOptions = { ...options, model };
+    for (let i = 0; i < retries; i++) {
+      try {
+        return await ai.models.generateContent(currentOptions);
+      } catch (error) {
+        lastError = error;
+        const status = error.status || error.code || error.error?.status || error.error?.code;
+        const isTransient = status === 503 || 
+                            status === 429 ||
+                            status === 'UNAVAILABLE' || 
+                            status === 'RESOURCE_EXHAUSTED' ||
+                            String(error.message).includes('503') || 
+                            String(error.message).includes('429') ||
+                            String(error.message).includes('high demand') || 
+                            String(error.message).includes('quota') ||
+                            String(error.message).includes('UNAVAILABLE') ||
+                            String(error.message).includes('RESOURCE_EXHAUSTED');
+        
+        if (isTransient) {
+          if (i < retries - 1) {
+            const delay = 2000 * (i + 1);
+            console.warn(`[API] 遭遇暫時性錯誤 (狀態碼/代碼: ${status || '未知'}, 錯誤訊息: ${error.message})，使用模型: ${model}，等待 ${delay / 1000} 秒後進行第 ${i + 1} 次重試...`);
+            await new Promise(resolve => setTimeout(resolve, delay));
+          } else {
+            console.warn(`[API] 模型 ${model} 已重試 ${retries} 次但仍遭遇暫時性錯誤。`);
+          }
+        } else {
+          // 若為非暫時性錯誤（如 400 格式錯誤或模型不存在/已廢棄的 404），則不重試，直接切換到下一個模型
+          console.warn(`[API] 模型 ${model} 遭遇非暫時性錯誤 (${status || error.message})，跳過重試，嘗試下一個備用模型...`);
+          break; 
+        }
       }
     }
   }
+
+  // 若所有備用模型均宣告失敗，拋出最後一次的錯誤
+  throw lastError;
 }
 
 // 定義 Gemini 意圖抽取的 JSON Schema (符合 OpenAPI 標準)
@@ -112,7 +151,12 @@ const calendarIntentSchema = {
         startDateTime: { type: 'string', description: '行程的開始時間，格式必須為 ISO 標準格式 (YYYY-MM-DDTHH:mm:ss)。如果為全天活動 (isAllDay 為 true)，時間部分請設為 00:00:00。如果不是全天活動，請設定為指定的時間。' },
         endDateTime: { type: 'string', description: '行程的結束時間，格式必須為 ISO 標準格式 (YYYY-MM-DDTHH:mm:ss)。如果為全天活動 (isAllDay 為 true)，日期必須是實際結束日期的「隔天」，且時間部分請設為 00:00:00（例如 6/9~6/10 的跨日全天活動，結束時間應設為 2026-06-11T00:00:00；若是單日活動如 6/9，則結束時間設為 2026-06-10T00:00:00）。如果不是全天活動，請設定為結束時間，若無預設為開始時間加 1 小時。' },
         isAllDay: { type: 'boolean', description: '是否為整天/全天活動。極重要核心規則：如果使用者只說了日期（例如：「6月18日去開會」）或節日（例如：「端午節餐會」）而「沒有明確指定具體的時間點/小時」（如未提到「中午12點」、「下午3點」、「18:00」等），請一律判定為全天活動（isAllDay 為 true）。只有在明確指定具體小時時間時才設為 false。' },
-        targetCalendar: { type: 'string', description: '使用者要求加入的目標日曆類型，選值為: "安大", "貝貝", "AI專用" (若無指明，預設為 "AI專用")。' }
+        targetCalendar: { type: 'string', description: '使用者要求加入的目標日曆類型，選值為: "安大", "貝貝", "AI專用" (若無指明，預設為 "AI專用")。' },
+        recurrence: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '若為重複性/週期性行程，請提供符合 Google Calendar API 規範的 RFC 5545 RRULE 規則字串陣列。例如：每週四重複直到 2026/08/21 應為 ["RRULE:FREQ=WEEKLY;BYDAY=TH;UNTIL=20260821"]；每週一、三、五重複應為 ["RRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR"]。若非重複性行程，請省略此欄位或設為空陣列。'
+        }
       },
       required: ['summary', 'startDateTime', 'endDateTime', 'isAllDay']
     },
@@ -472,7 +516,7 @@ function getWriteableCalendarId() {
 /**
  * 新增行程到使用者的可寫入行事曆中 (支援動態分流至安大、貝貝、AI助理專用日曆)
  */
-async function addCalendarEvent(summary, description, location, startDateTime, endDateTime, targetCalendar = 'AI專用', isAllDay = false) {
+async function addCalendarEvent(summary, description, location, startDateTime, endDateTime, targetCalendar = 'AI專用', isAllDay = false, recurrence = null) {
   let calendarId = getWriteableCalendarId(); // 預設為主要 AI 助理日曆
   let isRedirected = false;
 
@@ -491,7 +535,7 @@ async function addCalendarEvent(summary, description, location, startDateTime, e
     }
   }
 
-  console.log(`[行事曆智慧寫入] 目標分流: ${targetCalendar}, 實際寫入日曆: ${calendarId}, 重定向回 AI 日曆: ${isRedirected}, 全天活動: ${isAllDay}`);
+  console.log(`[行事曆智慧寫入] 目標分流: ${targetCalendar}, 實際寫入日曆: ${calendarId}, 重定向回 AI 日曆: ${isRedirected}, 全天活動: ${isAllDay}, 重複規則: ${JSON.stringify(recurrence)}`);
 
   const start = isAllDay 
     ? { date: startDateTime.split('T')[0] } 
@@ -508,7 +552,8 @@ async function addCalendarEvent(summary, description, location, startDateTime, e
       description: description || '',
       location: location || '',
       start: start,
-      end: end
+      end: end,
+      recurrence: recurrence && recurrence.length > 0 ? recurrence : undefined
     }
   });
 
@@ -692,7 +737,8 @@ function formatEventsForAI(events) {
  */
 async function handleCalendarMessage(message) {
   const userRawText = message.content.trim();
-  if (!userRawText) return;
+  const hasAttachments = message.attachments && message.attachments.size > 0;
+  if (!userRawText && !hasAttachments) return;
 
   // 顯示正在輸入中
   await message.channel.sendTyping();
@@ -713,16 +759,48 @@ async function handleCalendarMessage(message) {
     const currentWeekday = weekdays[new Date().getDay()];
     const timePromptReference = `SYSTEM_CURRENT_TIME: ${taipeiCurrentTime} 星期${currentWeekday}`;
 
+    // 處理圖片附件
+    const imageParts = [];
+    if (hasAttachments) {
+      for (const [_, attachment] of message.attachments) {
+        const contentType = attachment.contentType || '';
+        if (contentType.startsWith('image/')) {
+          try {
+            const res = await fetch(attachment.url);
+            if (res.ok) {
+              const arrayBuffer = await res.arrayBuffer();
+              const base64Data = Buffer.from(arrayBuffer).toString('base64');
+              imageParts.push({
+                inlineData: {
+                  data: base64Data,
+                  mimeType: contentType
+                }
+              });
+            }
+          } catch (downloadErr) {
+            console.error('[圖片下載失敗]', downloadErr);
+          }
+        }
+      }
+    }
+
+    // 構建 Gemini contents
+    const contents = [];
+    let textPrompt = `請根據下方的系統時間基準值，解析使用者在行事曆專區發言的意圖與提取行程細節。`;
+    if (imageParts.length > 0) {
+      textPrompt += ` 使用者上傳了 ${imageParts.length} 張圖片（可能為活動海報、行程截圖等），請仔細分析圖片中的文字與時間資訊以提取行事曆行程。`;
+    }
+    textPrompt += `\n\n【時間基準】\n${timePromptReference}\n\n【使用者輸入文字】\n${userRawText || '(無文字內容，僅上傳圖片)'}`;
+    
+    contents.push(textPrompt);
+    if (imageParts.length > 0) {
+      contents.push(...imageParts);
+    }
+
     // 2. 呼叫 Gemini 進行意圖分類 (QUERY 還是 ADD)
     const intentResponse = await generateContentWithRetry({
-      model: 'gemini-2.5-flash',
-      contents: `請根據下方的系統時間基準值，解析使用者在行事曆專區發言的意圖與提取行程細節。
-
-【時間基準】
-${timePromptReference}
-
-【使用者輸入文字】
-${userRawText}`,
+      model: 'gemini-3.5-flash',
+      contents: contents,
       config: {
         systemInstruction: `你是一個精準的行事曆意圖與行程抽取模組。請解析使用者的意圖。如果使用者明確表示要「新增行程、記下安排、安排行程」等，請歸類為 ADD 並抽取詳細資訊（時間請務必轉化為 YYYY-MM-DDTHH:mm:ss 格式，以時間基準為推算起點）；如果是要查詢、問答或一般對話，請歸類為 QUERY。請直接輸出 JSON 格式，不要包裹在 markdown code block 中。
 
@@ -745,9 +823,9 @@ ${userRawText}`,
 
     // 3. 根據意圖執行動作
     if (parsedIntent.action === 'ADD' && parsedIntent.eventDetails) {
-      const { summary, description, location, startDateTime, endDateTime, isAllDay, targetCalendar } = parsedIntent.eventDetails;
+      const { summary, description, location, startDateTime, endDateTime, isAllDay, targetCalendar, recurrence } = parsedIntent.eventDetails;
       
-      const result = await addCalendarEvent(summary, description, location, startDateTime, endDateTime, targetCalendar, isAllDay);
+      const result = await addCalendarEvent(summary, description, location, startDateTime, endDateTime, targetCalendar, isAllDay, recurrence);
       
       // 格式化顯示時間
       let timeRangeStr = '';
@@ -771,7 +849,22 @@ ${userRawText}`,
         timeRangeStr = `\`${startStr}\` 至 \`${endStr}\``;
       }
       
-      let replyMessage = `📅 **已成功為您新增行程！**\n📌 **活動名稱**：${summary}\n⏰ **時間**：${timeRangeStr}\n📍 **地點**：${location || '未設定'}\n📝 **說明**：${description || '無'}\n`;
+      let replyMessage = `📅 **已成功為您新增行程！**\n📌 **活動名稱**：${summary}\n⏰ **時間**：${timeRangeStr}\n`;
+      if (recurrence && recurrence.length > 0) {
+        const rawRule = recurrence.join(', ');
+        let friendlyRecurrence = rawRule;
+        if (rawRule.includes('FREQ=WEEKLY')) {
+          friendlyRecurrence = '每週重複';
+          if (rawRule.includes('BYDAY=TH')) friendlyRecurrence = '每週四重複';
+          const untilMatch = recurrence[0].match(/UNTIL=(\d{8})/);
+          if (untilMatch) {
+            const dateStr = untilMatch[1];
+            friendlyRecurrence += ` (直到 ${dateStr.slice(0,4)}/${dateStr.slice(4,6)}/${dateStr.slice(6,8)})`;
+          }
+        }
+        replyMessage += `🔁 **重複規則**：${friendlyRecurrence} (原始設定: \`${rawRule}\`)\n`;
+      }
+      replyMessage += `📍 **地點**：${location || '未設定'}\n📝 **說明**：${description || '無'}\n`;
       
       if (result.isRedirected) {
         replyMessage += `\n⚠️ **智慧提示**：由於 **${targetCalendar}** 目前的 iCloud 行事曆是**「唯讀訂閱」**類型，第三方系統無法直接寫入。我們已主動先為您新增到 **AI 助理專用日曆** 以免日程漏掉！\n💡 *如果您想啟用直接寫入，請在 Google Calendar 中為 ${targetCalendar} 建立一個專用日曆，並共用編輯權限給服務帳戶，最後告訴我即可！*`;
@@ -821,7 +914,7 @@ ${userRawText}
 5. 【極度重要】如果有「跨日/多天行程」（例如 6/9 ~ 6/11 的全天活動），請在整理「每日行程清單」時，務必將該行程「展開」並顯示在它涵蓋的每一天之下（也就是 6/9、6/10、6/11 的條目下都要出現該活動），讓主人每天的總覽都能看到。`;
 
       const geminiResponse = await generateContentWithRetry({
-        model: 'gemini-2.5-flash',
+        model: 'gemini-3.5-flash',
         contents: prompt,
         config: {
           systemInstruction: '你是一個極度貼心、聰明且專業的個人私人秘書，擅長將繁雜的 Google Calendar 行事曆整理成乾淨、溫馨、有條理的對話簡報。'
@@ -857,10 +950,10 @@ function initializeDailyBriefing() {
       const list = await queryAllUncompletedTodos(process.env.MY_DISCORD_ID);
 
       if (list.length === 0) {
-        await channel.send(`☀️ **早上好！今日朝會簡報** ☀️nn親愛的 <@${process.env.MY_DISCORD_ID}>，目前您的雲端試算表中**沒有任何未完成的待辦事項**喔！✨n祝您今天有個輕鬆愉快且效率滿滿的一天！💪`);
+        await channel.send(`☀️ **早上好！今日朝會簡報** ☀️\n\n親愛的 <@${process.env.MY_DISCORD_ID}>，目前您的雲端試算表中**沒有任何未完成的待辦事項**喔！✨\n祝您今天有個輕鬆愉快且效率滿滿的一天！💪`);
       } else {
-        let text = `☀️ **早上好！今日未完成待辦簡報** ☀️n`;
-        text += `親愛的 <@${process.env.MY_DISCORD_ID}>，以下是目前為您彙整尚未完成的任務清單，加油！nn`;
+        let text = `☀️ **早上好！今日未完成待辦簡報** ☀️\n`;
+        text += `親愛的 <@${process.env.MY_DISCORD_ID}>，以下是目前為您彙整尚未完成的任務清單，加油！\n\n`;
 
         list.forEach((item, idx) => {
           // 若有指定目標日期，以括號小字補充在後方，不破壞扁平清單結構
@@ -873,6 +966,14 @@ function initializeDailyBriefing() {
       }
     } catch (error) {
       console.error('[排程錯誤] 自動推送每日簡報時發生錯誤:', error);
+      try {
+        const channel = await discordClient.channels.fetch(process.env.TODO_CHANNEL_ID);
+        if (channel) {
+          await channel.send(`❌ **[排程錯誤] 自動推送每日待辦簡報時發生錯誤**\n👤 提醒：<@${process.env.MY_DISCORD_ID}>\n📝 **錯誤原因**：\`${error.message || error}\``);
+        }
+      } catch (sendErr) {
+        console.error('[排程錯誤] 無法將錯誤訊息傳送至 Discord:', sendErr);
+      }
     }
   }, {
     scheduled: true,
@@ -927,7 +1028,7 @@ ${formattedEvents}
 4. 在晨報最開頭主動 Ping 使用者（格式為：親愛的 <@${process.env.MY_DISCORD_ID}> 早安！）。`;
 
       const geminiResponse = await generateContentWithRetry({
-        model: 'gemini-2.5-flash',
+        model: 'gemini-3.5-flash',
         contents: prompt,
         config: {
           systemInstruction: '你是一個精緻貼心、聰明且專業的個人私人秘書，擅長將 Google Calendar 行事曆整理成乾淨、溫馨、極具條理的每日晨間行程早報。'
@@ -939,6 +1040,14 @@ ${formattedEvents}
 
     } catch (error) {
       console.error('[排程錯誤] 自動發送每日行事曆簡報時發生錯誤:', error);
+      try {
+        const channel = await discordClient.channels.fetch(process.env.CALENDAR_CHANNEL_ID);
+        if (channel) {
+          await channel.send(`❌ **[排程錯誤] 自動發送每日行事曆簡報時發生錯誤**\n👤 提醒：<@${process.env.MY_DISCORD_ID}>\n📝 **錯誤原因**：\`${error.message || error}\``);
+        }
+      } catch (sendErr) {
+        console.error('[排程錯誤] 無法將錯誤訊息傳送至 Discord:', sendErr);
+      }
     }
   }, {
     scheduled: true,
@@ -1037,7 +1146,7 @@ const discordClient = new Client({
   ]
 });
 
-discordClient.once('ready', () => {
+discordClient.once('clientReady', () => {
   console.log(`x1b[32m[上線] 機器人登入成功！登入帳號：${discordClient.user.tag}x1b[0m`);
   console.log(`請在指定的 Discord 文字頻道中發送訊息，ID 為：${process.env.TODO_CHANNEL_ID}`);
   // 上線時主動初始化試算表
@@ -1046,8 +1155,8 @@ discordClient.once('ready', () => {
   // 啟動每日簡報排程
   initializeDailyBriefing();
 
-  // 啟動島語訂位每小時掃描監控
-  initializeBookingMonitor();
+  // 啟動島語訂位每小時掃描監控 (已暫停)
+  // initializeBookingMonitor();
 });
 
 /**
@@ -1055,7 +1164,8 @@ discordClient.once('ready', () => {
  */
 async function handleTodoMessage(message) {
   const userRawText = message.content.trim();
-  if (!userRawText) return;
+  const hasAttachments = message.attachments && message.attachments.size > 0;
+  if (!userRawText && !hasAttachments) return;
 
   // 在 Discord 頻道顯示「機器人正在輸入中...」
   await message.channel.sendTyping();
@@ -1076,16 +1186,48 @@ async function handleTodoMessage(message) {
     const currentWeekday = weekdays[new Date().getDay()];
     const timePromptReference = `SYSTEM_CURRENT_TIME: ${taipeiCurrentTime} 星期${currentWeekday}`;
 
+    // 處理圖片附件
+    const imageParts = [];
+    if (hasAttachments) {
+      for (const [_, attachment] of message.attachments) {
+        const contentType = attachment.contentType || '';
+        if (contentType.startsWith('image/')) {
+          try {
+            const res = await fetch(attachment.url);
+            if (res.ok) {
+              const arrayBuffer = await res.arrayBuffer();
+              const base64Data = Buffer.from(arrayBuffer).toString('base64');
+              imageParts.push({
+                inlineData: {
+                  data: base64Data,
+                  mimeType: contentType
+                }
+              });
+            }
+          } catch (downloadErr) {
+            console.error('[圖片下載失敗]', downloadErr);
+          }
+        }
+      }
+    }
+
+    // 構建 Gemini contents
+    const contents = [];
+    let textPrompt = `請根據下方的系統時間基準值，解析使用者的輸入意圖。`;
+    if (imageParts.length > 0) {
+      textPrompt += ` 使用者上傳了 ${imageParts.length} 張圖片（可能為待辦清單截圖、手寫備忘錄等），請仔細分析圖片中的文字資訊以提取待辦項目。`;
+    }
+    textPrompt += `\n\n【時間基準】\n${timePromptReference}\n\n【使用者輸入文字】\n${userRawText || '(無文字內容，僅上傳圖片)'}`;
+    
+    contents.push(textPrompt);
+    if (imageParts.length > 0) {
+      contents.push(...imageParts);
+    }
+
     // 使用 Gemini 進行意圖抽取
     const geminiResponse = await generateContentWithRetry({
-      model: 'gemini-2.5-flash',
-      contents: `請根據下方的系統時間基準值，解析使用者的輸入意圖。
- 
-【時間基準】
-${timePromptReference}
- 
-【使用者輸入文字】
-${userRawText}`,
+      model: 'gemini-3.5-flash',
+      contents: contents,
       config: {
         systemInstruction: '你是一個精準的中文待辦事項語意解析模組。你的職責是解構使用者的自然語言，轉換成標準的 JSON 格式。\n\n【重要指示】\n如果使用者在一句話中包含「多個不同的動作」（例如：「2完成 增加 ESG 21C 加入公里數總和」包含了「完成第2項」以及「新增一項 ESG 21C 加入公里數總和」），請務必將它們拆分成多個獨立的物件放入 JSON 陣列中！千萬不要把不同的操作混淆在同一個物件裡。\n請勿在 JSON 以外加上任何解釋字眼。',
         responseMimeType: 'application/json',
@@ -1321,7 +1463,7 @@ ${userRawText}`,
     }
   } catch (error) {
     console.error('處理待辦事項訊息時發生錯誤:', error);
-    await message.reply('❌ 處理您的請求時發生錯誤。');
+    await message.reply(`❌ 處理您的待辦事項請求時發生錯誤。\n**詳細錯誤訊息**：\`${error.message || error}\``);
   }
 }
 
@@ -1374,48 +1516,9 @@ discordClient.on('messageCreate', async (message) => {
   // 避免回覆自己或其他的機器人
   if (message.author.bot) return;
 
-  // 0. 手動查詢島語訂位功能
+  // 0. 手動查詢島語訂位功能 (已暫停)
   if (message.content.trim() === '查詢島語') {
-    // 檢查頻道是否允許查詢，若要限制可在這裡判斷
-    await message.channel.send('🔍 正在手動查詢島語訂位，請稍候...');
-    try {
-      const results = await checkIslandBuffet();
-      let replyMsg = '';
-      
-      if (results.length === 1 && results[0].error === '403') {
-        replyMsg = `⚠️ **被島語擋住了 (403 Forbidden)**\n請稍後再試，或點擊連結手動確認:\nhttps://inline.app/booking/-NeqTSgDQOAYi30lg4a7:inline-live-3/-OfXjSw3386qiY1yTpOZ`;
-      } else {
-        const availableDates = results.filter((res) => res.hasSeats);
-        if (availableDates.length > 0) {
-          replyMsg = `🔥 **【島語手動查詢結果】** 🔥\n\n為您偵測到 **桃園台茂店 (6人 / 每週五中午時段)** 以下日期有空位：\n\n`;
-          availableDates.forEach((res) => {
-            const sourceTag = res.source ? `[${res.source}] ` : "";
-            replyMsg += `📅 **${res.date}: ✅ ${sourceTag}有位子！** 時段: ${res.times.join(", ")}\n`;
-          });
-          
-          // 依來源分別列出訂位連結
-          const inlineResults = results.filter(r => r.hasSeats && r.source && r.source.includes('inline'));
-          const eztableResults = results.filter(r => r.hasSeats && r.source === 'EZTABLE');
-          replyMsg += '\n🔥 **手刀搶位連結**:\n';
-          if (inlineResults.length > 0) {
-            replyMsg += `📌 inline: https://inline.app/booking/-NeqTSgDQOAYi30lg4a7:inline-live-3/-OfXjSw3386qiY1yTpOZ?groupSize=6\n`;
-          }
-          if (eztableResults.length > 0) {
-            replyMsg += `📌 EZTABLE: ${eztableResults[0].link}\n`;
-          }
-        } else {
-          replyMsg += '💡 目前查詢日期（每週五中午）均已全數額滿。';
-        }
-      }
-
-      await message.channel.send(replyMsg);
-    } catch (error) {
-      console.error('島語手動查詢錯誤:', error);
-      await message.channel.send(`❌ 島語查詢過程發生錯誤: ${error.message}`);
-    }
-
-    // 2. 查詢隱覓鐵板燒已取消，僅保留島語查詢。
-    
+    await message.channel.send('💡 島語手動與自動查詢功能目前已暫停使用。');
     return;
   }
 
@@ -1431,3 +1534,67 @@ discordClient.on('messageCreate', async (message) => {
 
 // 啟動登入 Discord 機器人
 discordClient.login(process.env.DISCORD_TOKEN);
+
+// ==========================================
+// 建立 API 伺服器 (供外部系統呼叫以發送訊息)
+// ==========================================
+const apiPort = process.env.API_PORT || 3333;
+
+const apiServer = http.createServer(async (req, res) => {
+  // 設定 CORS
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(200);
+    res.end();
+    return;
+  }
+
+  if (req.url === '/api/send-message' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => {
+      body += chunk;
+    });
+
+    req.on('end', async () => {
+      try {
+        const data = JSON.parse(body);
+        const { channelId, message } = data;
+
+        if (!channelId || !message) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ status: 'error', message: '請提供 channelId 與 message 欄位' }));
+          return;
+        }
+
+        // 尋找指定的 Discord 頻道
+        const channel = await discordClient.channels.fetch(channelId).catch(() => null);
+        if (!channel) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ status: 'error', message: '找不到該頻道或機器人無權限' }));
+          return;
+        }
+
+        // 發送訊息
+        await channel.send(message);
+        
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'success', message: '訊息發送成功' }));
+      } catch (error) {
+        console.error('API 發送訊息失敗:', error);
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'error', message: error.message }));
+      }
+    });
+  } else {
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'error', message: '找不到此 API 路由' }));
+  }
+});
+
+apiServer.listen(apiPort, () => {
+  console.log(`[API Server] 外部推播接口已啟動於 Port ${apiPort}`);
+  console.log(`[API Server] POST http://localhost:${apiPort}/api/send-message`);
+});
