@@ -63,6 +63,65 @@ const sheets = google.sheets({ version: 'v4', auth: googleAuth });
 const calendar = google.calendar({ version: 'v3', auth: googleAuth });
 const SPREADSHEET_ID = process.env.SPREADSHEET_ID;
 
+// ==========================================
+// 時區與時間處理輔助函數 (統一以 Asia/Taipei 為準)
+// ==========================================
+
+/**
+ * 將時間字串解析為 Asia/Taipei 時區的 Date 物件，避免伺服器時區干擾
+ */
+function parseTaipeiDateTime(dtStr) {
+  if (!dtStr) return new Date();
+  if (dtStr.includes('T')) {
+    const timePart = dtStr.split('T')[1];
+    if (!timePart.includes('+') && !timePart.includes('-') && !timePart.endsWith('Z')) {
+      return new Date(dtStr + '+08:00');
+    }
+  } else {
+    if (!dtStr.includes('+') && !dtStr.endsWith('Z')) {
+      return new Date(dtStr + 'T00:00:00+08:00');
+    }
+  }
+  return new Date(dtStr);
+}
+
+/**
+ * 將 Date 物件格式化為 Asia/Taipei 時區的 YYYY-MM-DD
+ */
+function formatDateInTaipei(date) {
+  const formatter = new Intl.DateTimeFormat('zh-TW', {
+    timeZone: 'Asia/Taipei',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  });
+  const parts = formatter.formatToParts(date);
+  const year = parts.find(p => p.type === 'year').value;
+  const month = parts.find(p => p.type === 'month').value;
+  const day = parts.find(p => p.type === 'day').value;
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * 取得當前 Asia/Taipei 時區的今日起算時間 (00:00:00)
+ */
+function getTaipeiTodayStart() {
+  const todayStr = formatDateInTaipei(new Date());
+  return new Date(`${todayStr}T00:00:00+08:00`);
+}
+
+/**
+ * 取得 Date 物件在 Asia/Taipei 時區的星期 (0-6，0 代表星期日)
+ */
+function getTaipeiDayOfWeek(date) {
+  const dayName = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Taipei',
+    weekday: 'short'
+  }).format(date);
+  const mapping = { 'Sun': 0, 'Mon': 1, 'Tue': 2, 'Wed': 3, 'Thu': 4, 'Fri': 5, 'Sat': 6 };
+  return mapping[dayName];
+}
+
 // 初始化 Google Gemini API (使用最新 @google/genai SDK)
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
@@ -554,11 +613,11 @@ async function addCalendarEvent(summary, description, location, startDateTime, e
 
   const start = isAllDay 
     ? { date: startDateTime.split('T')[0] } 
-    : { dateTime: new Date(startDateTime).toISOString(), timeZone: 'Asia/Taipei' };
+    : { dateTime: parseTaipeiDateTime(startDateTime).toISOString(), timeZone: 'Asia/Taipei' };
 
   const end = isAllDay 
     ? { date: endDateTime.split('T')[0] } 
-    : { dateTime: new Date(endDateTime).toISOString(), timeZone: 'Asia/Taipei' };
+    : { dateTime: parseTaipeiDateTime(endDateTime).toISOString(), timeZone: 'Asia/Taipei' };
 
   const response = await calendar.events.insert({
     calendarId: calendarId,
@@ -588,15 +647,15 @@ async function getCalendarEvents(customTimeMin = null, customTimeMax = null) {
   
   // 計算今天的開始時間 00:00:00.000 (若無傳入則預設)
   const timeMin = customTimeMin 
-    ? new Date(customTimeMin)
-    : new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    ? parseTaipeiDateTime(customTimeMin)
+    : getTaipeiTodayStart();
 
   let timeMax;
   if (customTimeMax) {
-    timeMax = new Date(customTimeMax);
+    timeMax = parseTaipeiDateTime(customTimeMax);
   } else {
     // 計算距離當週日還剩幾天 (台灣習慣：週日為本週結束)
-    const currentDay = now.getDay(); // 0 是週日，1~6 是週一~週六
+    const currentDay = getTaipeiDayOfWeek(now); // 0 是週日，1~6 是週一~週六
     const daysToSunday = currentDay === 0 ? 0 : 7 - currentDay;
     // 取得當週日的結束時間 23:59:59.999
     timeMax = new Date(timeMin.getTime() + (daysToSunday * 24 * 60 * 60 * 1000) + (24 * 60 * 60 * 1000) - 1);
@@ -723,9 +782,9 @@ function formatEventsForAI(events) {
     // 如果是全天活動 (只有 date 沒有 dateTime)，Google Calendar 的 end date 是 exclusive 的
     // 為了讓 AI 正確理解真正的活動結束日期，我們要把 end date 減去一天
     if (e.end.date && !e.end.dateTime) {
-      const endDateObj = new Date(e.end.date);
+      const endDateObj = parseTaipeiDateTime(e.end.date);
       endDateObj.setDate(endDateObj.getDate() - 1);
-      end = endDateObj.toISOString().split('T')[0];
+      end = formatDateInTaipei(endDateObj);
     }
 
     const summary = e.summary || '未命名活動';
@@ -771,7 +830,7 @@ async function handleCalendarMessage(message) {
       hour12: false
     });
     const weekdays = ['日', '一', '二', '三', '四', '五', '六'];
-    const currentWeekday = weekdays[new Date().getDay()];
+    const currentWeekday = weekdays[getTaipeiDayOfWeek(new Date())];
     const timePromptReference = `SYSTEM_CURRENT_TIME: ${taipeiCurrentTime} 星期${currentWeekday}`;
 
     // 處理圖片附件
@@ -849,9 +908,9 @@ async function handleCalendarMessage(message) {
         
         // Google Calendar 的 all-day end date 是排他性的 (exclusive)，
         // 為了顯示給使用者看，我們要把 endDateTime 減去一天來得到「真正的活動最後一天」。
-        const endDateObj = new Date(endDateTime);
+        const endDateObj = parseTaipeiDateTime(endDateTime);
         endDateObj.setDate(endDateObj.getDate() - 1);
-        const endDay = endDateObj.toISOString().split('T')[0];
+        const endDay = formatDateInTaipei(endDateObj);
         
         if (startDay === endDay) {
           timeRangeStr = `整天 (\`${startDay}\`)`;
@@ -859,8 +918,8 @@ async function handleCalendarMessage(message) {
           timeRangeStr = `跨日全天 (\`${startDay}\` ~ \`${endDay}\`)`;
         }
       } else {
-        const startStr = new Date(startDateTime).toLocaleString('zh-TW', { timeZone: 'Asia/Taipei' });
-        const endStr = new Date(endDateTime).toLocaleString('zh-TW', { timeZone: 'Asia/Taipei' });
+        const startStr = parseTaipeiDateTime(startDateTime).toLocaleString('zh-TW', { timeZone: 'Asia/Taipei' });
+        const endStr = parseTaipeiDateTime(endDateTime).toLocaleString('zh-TW', { timeZone: 'Asia/Taipei' });
         timeRangeStr = `\`${startStr}\` 至 \`${endStr}\``;
       }
       
@@ -903,8 +962,8 @@ async function handleCalendarMessage(message) {
       const events = await getCalendarEvents(timeMin, timeMax);
       const formattedEvents = formatEventsForAI(events);
 
-      const actualStartStr = new Date(timeMin || new Date().setHours(0,0,0,0)).toLocaleString('zh-TW', { timeZone: 'Asia/Taipei' });
-      const actualEndStr = new Date(timeMax || new Date().getTime() + 5*24*60*60*1000).toLocaleString('zh-TW', { timeZone: 'Asia/Taipei' });
+      const actualStartStr = (timeMin ? parseTaipeiDateTime(timeMin) : getTaipeiTodayStart()).toLocaleString('zh-TW', { timeZone: 'Asia/Taipei' });
+      const actualEndStr = (timeMax ? parseTaipeiDateTime(timeMax) : new Date(getTaipeiTodayStart().getTime() + 5 * 24 * 60 * 60 * 1000)).toLocaleString('zh-TW', { timeZone: 'Asia/Taipei' });
 
       const prompt = `您是使用者的專業私人秘書。使用者在 Discord 的行事曆對話專區向您發送了訊息。
 請根據下方的「時間基準」、「此次日曆數據查詢區間」以及「使用者在此區間內的 Google Calendar 合併行事曆事件（已包含安大、貝貝與專用日曆）」，針對使用者的輸入給予溫馨、精確、口語化且排版美觀的繁體中文回覆。
@@ -1021,7 +1080,7 @@ function initializeDailyBriefing() {
         hour12: false
       });
       const weekdays = ['日', '一', '二', '三', '四', '五', '六'];
-      const currentWeekday = weekdays[new Date().getDay()];
+      const currentWeekday = weekdays[getTaipeiDayOfWeek(new Date())];
       const timePromptReference = `SYSTEM_CURRENT_TIME: ${taipeiCurrentTime} 星期${currentWeekday}`;
 
       // 3. 讓 Gemini 來幫忙整理成極度精美的「今日行程」與「本週行程」早報！
@@ -1198,7 +1257,7 @@ async function handleTodoMessage(message) {
       hour12: false
     });
     const weekdays = ['日', '一', '二', '三', '四', '五', '六'];
-    const currentWeekday = weekdays[new Date().getDay()];
+    const currentWeekday = weekdays[getTaipeiDayOfWeek(new Date())];
     const timePromptReference = `SYSTEM_CURRENT_TIME: ${taipeiCurrentTime} 星期${currentWeekday}`;
 
     // 處理圖片附件

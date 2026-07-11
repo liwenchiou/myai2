@@ -109,10 +109,33 @@ const BUSINESS_ID = "-NeqTSgDQOAYi30lg4a7:inline-live-3";
 const BRANCH_ID = "-OfXjSw3386qiY1yTpOZ"; // 桃園台茂店
 const EZTABLE_ID = 17778;
 
+function formatDateInTaipei(date) {
+  const formatter = new Intl.DateTimeFormat('zh-TW', {
+    timeZone: 'Asia/Taipei',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  });
+  const parts = formatter.formatToParts(date);
+  const year = parts.find(p => p.type === 'year').value;
+  const month = parts.find(p => p.type === 'month').value;
+  const day = parts.find(p => p.type === 'day').value;
+  return `${year}-${month}-${day}`;
+}
+
+function getTaipeiTodayStart() {
+  const todayStr = formatDateInTaipei(new Date());
+  return new Date(`${todayStr}T00:00:00+08:00`);
+}
+
 // 判斷是否為目標日期 (每週五)
 function isTargetDay(dateStr) {
-  const day = new Date(dateStr).getDay();
-  return day === 5; // 5 代表星期五
+  const date = new Date(dateStr + 'T00:00:00+08:00');
+  const dayName = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Taipei',
+    weekday: 'short'
+  }).format(date);
+  return dayName === 'Fri';
 }
 
 // 篩選中午時段 (11:00 ~ 14:30)
@@ -203,12 +226,29 @@ async function checkIslandBuffet() {
   }
 
   // 解析資料
-  const today = new Date();
-  const endAt = new Date(today.getFullYear(), today.getMonth() + 3, 0);
+  const today = getTaipeiTodayStart();
+  const formatter = new Intl.DateTimeFormat('zh-TW', {
+    timeZone: 'Asia/Taipei',
+    year: 'numeric',
+    month: '2-digit'
+  });
+  const parts = formatter.formatToParts(new Date());
+  const year = parseInt(parts.find(p => p.type === 'year').value, 10);
+  const month = parseInt(parts.find(p => p.type === 'month').value, 10);
+  
+  let targetYear = year;
+  let targetMonth = month + 3;
+  if (targetMonth > 12) {
+    targetMonth -= 12;
+    targetYear += 1;
+  }
+  const nextMonthFirstDay = new Date(`${targetYear}-${String(targetMonth).padStart(2, '0')}-01T00:00:00+08:00`);
+  const endAt = new Date(nextMonthFirstDay.getTime() - 1);
+  
   let current = new Date(today);
 
   while (current <= endAt) {
-    const dateStr = current.toISOString().split("T")[0];
+    const dateStr = formatDateInTaipei(current);
     if (isTargetDay(dateStr)) {
       const info = capacities[dateStr];
       let times = [];
@@ -236,7 +276,7 @@ async function checkIslandBuffet() {
         times: times,
       };
     }
-    current.setDate(current.getDate() + 1);
+    current = new Date(current.getTime() + 24 * 60 * 60 * 1000);
   }
 
   // 2. 嘗試查詢 EZTABLE
@@ -325,12 +365,29 @@ async function checkInmitTeppanyaki() {
     }
 
     // 解析資料
-    const today = new Date();
-    const endAt = new Date(today.getFullYear(), today.getMonth() + 3, 0);
+    const today = getTaipeiTodayStart();
+    const formatter = new Intl.DateTimeFormat('zh-TW', {
+      timeZone: 'Asia/Taipei',
+      year: 'numeric',
+      month: '2-digit'
+    });
+    const parts = formatter.formatToParts(new Date());
+    const year = parseInt(parts.find(p => p.type === 'year').value, 10);
+    const month = parseInt(parts.find(p => p.type === 'month').value, 10);
+    
+    let targetYear = year;
+    let targetMonth = month + 3;
+    if (targetMonth > 12) {
+      targetMonth -= 12;
+      targetYear += 1;
+    }
+    const nextMonthFirstDay = new Date(`${targetYear}-${String(targetMonth).padStart(2, '0')}-01T00:00:00+08:00`);
+    const endAt = new Date(nextMonthFirstDay.getTime() - 1);
+    
     let current = new Date(today);
 
     while (current <= endAt) {
-      const dateStr = current.toISOString().split("T")[0];
+      const dateStr = formatDateInTaipei(current);
       const info = capacities[dateStr];
       let times = [];
       let hasSeats = false;
@@ -358,7 +415,7 @@ async function checkInmitTeppanyaki() {
           link: `https://inline.app/booking/${INMIT_COMPANY_ID}/${branch.id}?groupSize=2`
         });
       }
-      current.setDate(current.getDate() + 1);
+      current = new Date(current.getTime() + 24 * 60 * 60 * 1000);
     }
   }
 
